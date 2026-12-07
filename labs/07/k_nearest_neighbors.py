@@ -79,7 +79,31 @@ def main(args: argparse.Namespace) -> float:
     # - "uniform": all nearest neighbors have the same weight,
     # - "inverse": `1/distances` is used as weights,
     # - "softmax": `softmax(-distances)` is used as weights.
-    test_predictions = ...
+    test_predictions = np.zeros(len(test_data), dtype=int)
+    test_neighbors = np.zeros([len(test_data), args.k], dtype=int)
+
+    for i, example in enumerate(test_data):
+        # L^p distance of the test example to every training example.
+        distances = np.sum(np.abs(train_data - example) ** args.p, axis=1) ** (1 / args.p)
+
+        # Indices of the `k` nearest training examples (stable sort => deterministic ties).
+        neighbors = np.argsort(distances, kind="stable")[:args.k]
+        test_neighbors[i] = neighbors
+        neighbor_distances = distances[neighbors]
+
+        # Weights of the neighbors.
+        if args.weights == "uniform":
+            weights = np.ones(args.k)
+        elif args.weights == "inverse":
+            weights = 1 / neighbor_distances
+        elif args.weights == "softmax":
+            # Numerically stable softmax of the negated distances.
+            weights = np.exp(-neighbor_distances + neighbor_distances.min())
+            weights /= np.sum(weights)
+
+        # Weighted vote; `argmax` returns the smallest class number on ties.
+        votes = np.bincount(train_target[neighbors], weights=weights, minlength=10)
+        test_predictions[i] = np.argmax(votes)
 
     accuracy = sklearn.metrics.accuracy_score(test_target, test_predictions)
 

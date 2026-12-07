@@ -17,6 +17,7 @@ import argparse
 from typing import SupportsFloat, Optional, Union, Sequence
 
 import numpy as np
+import scipy
 import sklearn.datasets
 import sklearn.model_selection
 from sklearn.base import BaseEstimator
@@ -31,6 +32,88 @@ parser.add_argument("--recodex", default=False, action="store_true", help="Runni
 parser.add_argument("--seed", default=72, type=int, help="Random seed")
 parser.add_argument("--test_size", default=0.5, type=lambda x: int(x) if x.isdigit() else float(x), help="Test size")
 # If you add more arguments, ReCodEx will keep them with your default values.
+
+
+class NaiveBayes:
+    """Base class: stores class priors and turns per-class feature
+    likelihoods into joint / posterior probabilities i"""
+
+    def __init__(self, classes: int, alpha: float) -> None:
+        self.classes = classes
+        self.alpha = alpha
+        self.log_prior = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "NaiveBayes":
+        # The class prior is the distribution of the train data classes.
+        counts = np.bincount(y, minlength=self.classes)
+        self.log_prior = np.log(counts / len(y))
+        self._fit_likelihood(self._transform(X), y)
+        return self
+
+    def _transform(self, X: np.ndarray) -> np.ndarray:
+        return X
+
+    def _fit_likelihood(self, X: np.ndarray, y: np.ndarray) -> None: ...
+
+    def _log_likelihood_per_class(self, X: np.ndarray) -> np.ndarray:
+        """Return log P(x | class) of shape [len(X), classes]."""
+        ...
+
+    def joint_log_proba(self, X: np.ndarray) -> np.ndarray:
+        """Return log P(x, class) of shape [len(X), classes]."""
+        return self.log_prior[np.newaxis, :] + self._log_likelihood_per_class(self._transform(X))
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return np.argmax(self.joint_log_proba(X), axis=1)
+
+    def log_likelihood(self, X: np.ndarray, y: np.ndarray) -> SupportsFloat:
+        """Return sum_i log P(x_i, t_i)."""
+        return np.sum(self.joint_log_proba(X)[np.arange(len(y)), y])
+
+
+class GaussianNaiveBayes(NaiveBayes):
+    def _fit_likelihood(self, X, y):
+        n_features = X.shape[1]
+        self.means = np.zeros((self.classes, n_features))
+        self.variances = np.zeros((self.classes, n_features))
+        for k in range(self.classes):
+            X_k = X[y == k]
+            self.means[k] = np.mean(X_k, axis=0)
+            # 1/N * sum (x - mean)^2, increased by alpha.
+            self.variances[k] = np.var(X_k, axis=0) + self.alpha
+
+    def _log_likelihood_per_class(self, X):
+        return np.stack([
+            np.sum(scipy.stats.norm.logpdf(X, loc=self.means[k], scale=np.sqrt(self.variances[k])), axis=1)
+            for k in range(self.classes)
+        ], axis=1)
+
+
+class MultinomialNaiveBayes(NaiveBayes):
+    def _fit_likelihood(self, X, y):
+        n_features = X.shape[1]
+        counts = np.stack([X[y == k].sum(axis=0) for k in range(self.classes)]) + self.alpha
+        self.log_feature_proba = np.log(counts / (counts.sum(axis=1, keepdims=True)))
+        assert self.log_feature_proba.shape == (self.classes, n_features)
+
+    def _log_likelihood_per_class(self, X):
+        return X @ self.log_feature_proba.T
+
+
+class BernoulliNaiveBayes(NaiveBayes):
+    def _transform(self, X):
+        # Binarize: feature is one iff its value is >= 8.
+            return (X >= 8).astype(np.float64)
+
+    def _fit_likelihood(self, X, y):
+        ones = np.stack([X[y == k].sum(axis=0) for k in range(self.classes)])
+        totals = np.bincount(y, minlength=self.classes)[:, np.newaxis]
+        p = (ones + self.alpha) / (totals + 2 * self.alpha)
+        self.log_p = np.log(p)
+        self.log_not_p = np.log1p(-p)
+
+    def _log_likelihood_per_class(self, X):
+        return X @ self.log_p.T + (1 - X) @ self.log_not_p.T
 
 
 def main(args: argparse.Namespace) -> tuple[float, float]:
@@ -65,7 +148,7 @@ def main(args: argparse.Namespace) -> tuple[float, float]:
         "gaussian": GaussianNaiveBayes,
         "multinomial": MultinomialNaiveBayes,
         "bernoulli": BernoulliNaiveBayes
-    }[args.naive_bayes_type](classes=[list(range(args.classes))], alpha=args.alpha).fit(train_data, train_target)
+    }[args.naive_bayes_type](classes=args.classes, alpha=args.alpha).fit(train_data, train_target)
 
     # TODO: Predict the test data classes, and compute
     # - the test set accuracy, and
@@ -76,89 +159,6 @@ def main(args: argparse.Namespace) -> tuple[float, float]:
     test_log_probability = model.log_likelihood(test_data, test_target)
 
     return 100 * test_accuracy, test_log_probability
-
-
-class NaiveBayes:
-    classes: Optional[Sequence[Sequence[object]]]
-
-    def __init__(self, classes: Optional[Union[Sequence[np.integer], np.integer]] =None, alpha: SupportsFloat=1e-9):
-        self.alpha = alpha
-        self.classes = classes
-        self.class_probabilities = None
-
-    def fit(self, X: np.ndarray, y: np.ndarray):
-        if self.classes is None:
-            self.classes = [list(set(y[:,i])) for i in range(y.shape[1])]\
-                if y.dtype == np.dtypes.ObjectDType or y.dtype == np.dtypes.BoolDType\
-                   or np.issubdtype(y.dtype, np.integer)\
-                else np.ndarray((y.shape[1], 0), dtype=y.dtype)
-
-        self.class_probabilities = np.zeros((len(self.classes), max(map(len, self.classes))),
-                                            dtype=np.dtypes.Float64DType)
-
-        for target in range(y.shape[1]):
-            for class_index in len(self.classes[target]):
-                c = self.classes[target][class_index]
-                self.class_probabilities[target][class_index] = np.sum(y[:, target] == c) / y.shape[0]
-
-        return self
-
-
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        return self.classes[np.argmax(self.predict_weights(X), axis=2)]
-
-    def predict_weights(self, X: np.ndarray) -> np.ndarray:
-        return np.dot(self._conditional_proba(X), self.class_probabilities)
-
-    def _conditional_proba(self, X: np.ndarray) -> np.ndarray: ...
-
-    def log_likelihood(self, X: np.ndarray, y: np.ndarray) -> SupportsFloat: ...
-
-
-class BernoulliNaiveBayes(NaiveBayes):
-    def fit(self, X, y):
-        return self
-
-    def log_likelihood(self, X, y) -> SupportsFloat:
-        return 0
-
-
-class GaussianNaiveBayes(NaiveBayes):
-    def __init__(self, classes=None, alpha=1e-9):
-        super().__init__(classes, alpha)
-        self.means = None
-        self.variances = None
-
-    def fit(self, X: np.ndarray, y: np.ndarray):
-        super().fit(X, y)
-        n_features = X.shape[1]
-        shape = (n_features, len(self.classes))
-        self.means = np.ndarray(shape, dtype=np.dtypes.Float64DType)
-        self.variances = np.full(shape, self.alpha, dtype=np.dtypes.Float64DType)
-
-        for k in range(len(self.classes)):
-            class_mask = np.repeat((y[:, self.classes[k]] != 0)[:, np.newaxis], n_features, axis=1)
-            self.means[:, k] = np.mean(X, axis=0, where=class_mask)
-            self.variances[:, k] += np.var(X, axis=0, where=class_mask)
-
-        return self
-
-    def log_likelihood(self, X, y) -> SupportsFloat:
-        return 0
-
-
-class MultinomialNaiveBayes(NaiveBayes):
-    def __init__(self, alpha=1e-9):
-        super().__init__(alpha)
-
-    def fit(self, X, y):
-        return self
-
-    def predict(self, X):
-        return self
-
-    def log_likelihood(self, X, y) -> SupportsFloat:
-        return 0
 
 
 if __name__ == "__main__":
