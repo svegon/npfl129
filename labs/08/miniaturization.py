@@ -24,6 +24,7 @@ import urllib.request
 import numpy as np
 import numpy.typing as npt
 import sklearn.neural_network
+from sklearn.preprocessing import OneHotEncoder, LabelBinarizer
 
 parser = argparse.ArgumentParser()
 # These arguments will be set appropriately by ReCodEx, even if you change them.
@@ -89,9 +90,12 @@ def main(args: argparse.Namespace) -> Optional[npt.ArrayLike]:
         # We are training a model.
         np.random.seed(args.seed)
         train = Dataset()
+        target = LabelBinarizer().fit_transform(train.target)
 
         # TODO: Train a model on the given dataset and store it in `model`.
-        model = ...
+        model = MLPFullDistributionClassifier(hidden_layer_sizes=(100, 100), activation="relu", solver="adam",
+                                              learning_rate_init=0.001, max_iter=10000)
+        model.fit(train.data, target)
 
         # If you trained one or more MLPs, you can use the following code
         # to compress it significantly (approximately 12 times). The snippet
@@ -104,6 +108,7 @@ def main(args: argparse.Namespace) -> Optional[npt.ArrayLike]:
         with lzma.open(args.model_path, "wb") as model_file:
             pickle.dump(model, model_file)
 
+        print(f"Model itself has size {os.path.getsize(args.model_path)} bytes.")
     else:
         # Use the model and return test set predictions, either as a Python list or a NumPy array.
         test = Dataset(args.predict)
@@ -112,9 +117,20 @@ def main(args: argparse.Namespace) -> Optional[npt.ArrayLike]:
             model = pickle.load(model_file)
 
         # TODO: Generate `predictions` with the test set predictions.
-        predictions = ...
+        predictions = model.predict(test.data)
 
         return predictions
+
+    if not args.recodex:
+        test = Dataset()
+        data = test.data
+        target = LabelBinarizer().fit_transform(test.target)
+
+        with lzma.open(args.model_path, "rb") as model_file:
+            model = pickle.load(model_file)
+
+        accuracy = sklearn.metrics.accuracy_score(target, model.predict(data))
+        print(f"Test set accuracy: {accuracy:.3f}")
 
 
 if __name__ == "__main__":
